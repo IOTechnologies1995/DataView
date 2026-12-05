@@ -85,7 +85,8 @@ class ExplorerViewModel(application: Application) : AndroidViewModel(application
         _uiState.update { it.copy(sources = sources) }
         if (sources.none { it.id == state.activeSource?.id }) {
             sources.firstOrNull()?.let { selectSource(it) }
-        } else if (state.activeSource is StorageSource.LocalVault) {
+            emitStatus("Storage disconnected or permission revoked", isError = true)
+        } else if (state.activeSource is StorageSource.LocalVault && state.sources.none { it is StorageSource.DeviceVolume }) {
             sources.filterIsInstance<StorageSource.DeviceVolume>().firstOrNull()?.let { selectSource(it) }
         }
     }
@@ -95,7 +96,7 @@ class ExplorerViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             val listed = repository.listDirectory(loc)
-            val telemetry = repository.getStorageTelemetry(listed.size)
+            val telemetry = repository.getStorageTelemetry(listed.size, loc)
             _uiState.update { state ->
                 if (state.currentLocation?.id != loc.id) return@update state
                 val validSelected = state.selectedIds.intersect(listed.map { it.id }.toSet())
@@ -121,6 +122,9 @@ class ExplorerViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 activeSource = source,
+                rawItems = emptyList(),
+                visibleItems = emptyList(),
+                activePreview = ActivePreview.None,
                 breadcrumbs = listOf(rootLoc),
                 selectedIds = emptySet(),
                 searchQuery = "",
