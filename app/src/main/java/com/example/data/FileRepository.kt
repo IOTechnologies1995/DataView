@@ -260,6 +260,7 @@ class FileRepository(private val context: Context) {
         }
         runCatching {
             if (parent.localDir != null) {
+                requireSafePath(parent.localDir)
                 val target = File(parent.localDir, cleanName)
                 if (target.exists()) throw IllegalStateException("Directory already exists")
                 if (!target.mkdir()) throw IllegalStateException("Could not create directory")
@@ -284,6 +285,7 @@ class FileRepository(private val context: Context) {
             var deletedCount = 0
             for (item in items) {
                 val success = if (item.localFile != null) {
+                    requireSafePath(item.localFile)
                     item.localFile.deleteRecursively()
                 } else if (item.contentUri != null) {
                     DocumentsContract.deleteDocument(context.contentResolver, item.contentUri)
@@ -306,6 +308,7 @@ class FileRepository(private val context: Context) {
         }
         runCatching {
             if (item.localFile != null) {
+                requireSafePath(item.localFile)
                 val parent = item.localFile.parentFile ?: throw IllegalStateException("Missing parent")
                 val target = File(parent, newName)
                 if (target.exists()) throw IllegalStateException("Name already in use")
@@ -328,6 +331,8 @@ class FileRepository(private val context: Context) {
         runCatching {
             var processed = 0
             for (item in clipboard.items) {
+                item.localFile?.let(::requireSafePath)
+                destination.localDir?.let(::requireSafePath)
                 if (isMovingIntoSelfOrDescendant(item, destination)) {
                     throw IllegalStateException("Cannot place folder '${item.name}' inside itself")
                 }
@@ -368,6 +373,8 @@ class FileRepository(private val context: Context) {
             var movedCount = 0
             val undoRecords = mutableListOf<LocalMoveUndo>()
             for (item in items) {
+                item.localFile?.let(::requireSafePath)
+                destination.localDir?.let(::requireSafePath)
                 if (isMovingIntoSelfOrDescendant(item, destination)) {
                     continue
                 }
@@ -440,6 +447,7 @@ class FileRepository(private val context: Context) {
                 }
 
                 if (destination.localDir != null) {
+                    requireSafePath(destination.localDir)
                     val target = uniqueLocalTarget(destination.localDir, finalName)
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         FileOutputStream(target).use { output ->
@@ -499,6 +507,11 @@ class FileRepository(private val context: Context) {
         }
     }
 
+    private fun requireSafePath(file: File) {
+        if (Regex("(?i)(^|/)Android/(data|obb)(/|$)").containsMatchIn(file.canonicalPath))
+            throw java.io.IOException("Protected Android directory")
+    }
+
     private fun isMovingIntoSelfOrDescendant(item: DataFileItem, destination: DirectoryLocation): Boolean {
         if (!item.isDirectory) return false
         if (item.localFile != null && destination.localDir != null) {
@@ -539,6 +552,8 @@ class FileRepository(private val context: Context) {
     }
 
     private fun copyLocalRecursive(src: File, dst: File) {
+        requireSafePath(src)
+        requireSafePath(dst)
         if (src.isDirectory) {
             if (!dst.mkdirs() && !dst.isDirectory) throw java.io.IOException("Cannot create destination")
             (src.listFiles() ?: throw java.io.IOException("Cannot enumerate source directory")).forEach { child ->
@@ -554,6 +569,7 @@ class FileRepository(private val context: Context) {
     }
 
     private fun copySafToLocalRecursive(treeUri: Uri, docId: String, isDir: Boolean, dst: File) {
+        requireSafePath(dst)
         if (isDir) {
             if (!dst.mkdirs()) throw java.io.IOException("Cannot create destination")
             val children = listSafDirectory(treeUri, docId, strict = true)
@@ -572,6 +588,7 @@ class FileRepository(private val context: Context) {
     }
 
     private fun copyLocalToSafRecursive(src: File, dstTreeUri: Uri, dstParentDocId: String) {
+        requireSafePath(src)
         val parentUri = DocumentsContract.buildDocumentUriUsingTree(dstTreeUri, dstParentDocId)
         if (src.isDirectory) {
             val createdDirUri = DocumentsContract.createDocument(
