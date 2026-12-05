@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.datafilemanager.qxvzkp"
     minSdk = 24
     targetSdk = 36
-    versionCode = 3
-    versionName = "1.1-alpha2"
+    versionCode = 4
+    versionName = "1.1-beta1"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
