@@ -64,16 +64,30 @@ class ExplorerViewModel(application: Application) : AndroidViewModel(application
             repository.ensureStarterWorkspace()
             val localSource = StorageSource.LocalVault(repository.getLocalVaultRoot())
             val safSources = repository.loadMountedSafSources()
-            val allSources = listOf(localSource) + safSources
-            val rootLoc = repository.getRootLocation(localSource)
+            val allSources = listOf(localSource) + repository.discoverDeviceSources() + safSources
+            val initial = allSources.filterIsInstance<StorageSource.DeviceVolume>().firstOrNull() ?: localSource
+            val rootLoc = repository.getRootLocation(initial)
             _uiState.update {
                 it.copy(
                     sources = allSources,
-                    activeSource = localSource,
+                    activeSource = initial,
                     breadcrumbs = listOf(rootLoc)
                 )
             }
             refreshCurrentDirectory()
+        }
+    }
+
+    fun refreshStorageSources() {
+        val state = _uiState.value
+        if (state.sources.isEmpty()) return
+        val sources = state.sources.filterIsInstance<StorageSource.LocalVault>() + repository.discoverDeviceSources() + repository.loadMountedSafSources()
+        _uiState.update { it.copy(sources = sources) }
+        if (sources.none { it.id == state.activeSource?.id }) {
+            sources.firstOrNull()?.let { selectSource(it) }
+            emitStatus("Storage disconnected or permission revoked", isError = true)
+        } else if (state.activeSource is StorageSource.LocalVault && state.sources.none { it is StorageSource.DeviceVolume }) {
+            sources.filterIsInstance<StorageSource.DeviceVolume>().firstOrNull()?.let { selectSource(it) }
         }
     }
 
@@ -82,8 +96,9 @@ class ExplorerViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             _uiState.update { it.copy(isLoading = true) }
             val listed = repository.listDirectory(loc)
-            val telemetry = repository.getStorageTelemetry(listed.size)
+            val telemetry = repository.getStorageTelemetry(listed.size, loc)
             _uiState.update { state ->
+                if (state.currentLocation?.id != loc.id) return@update state
                 val validSelected = state.selectedIds.intersect(listed.map { it.id }.toSet())
                 state.copy(
                     rawItems = listed,
@@ -107,6 +122,9 @@ class ExplorerViewModel(application: Application) : AndroidViewModel(application
         _uiState.update {
             it.copy(
                 activeSource = source,
+                rawItems = emptyList(),
+                visibleItems = emptyList(),
+                activePreview = ActivePreview.None,
                 breadcrumbs = listOf(rootLoc),
                 selectedIds = emptySet(),
                 searchQuery = "",

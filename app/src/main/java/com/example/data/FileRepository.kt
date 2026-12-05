@@ -103,6 +103,7 @@ class FileRepository(private val context: Context) {
                 name = "ROOT",
                 localDir = source.rootDir
             )
+            is StorageSource.DeviceVolume -> DirectoryLocation(source.rootDir.absolutePath, source.label, localDir = source.rootDir)
             is StorageSource.SafTree -> {
                 val docId = DocumentsContract.getTreeDocumentId(source.treeUri)
                 DirectoryLocation(
@@ -113,6 +114,17 @@ class FileRepository(private val context: Context) {
                 )
             }
         }
+    }
+
+    fun discoverDeviceSources(): List<StorageSource.DeviceVolume> {
+        if (android.os.Build.VERSION.SDK_INT < 30 || !android.os.Environment.isExternalStorageManager()) return emptyList()
+        val manager = context.getSystemService(android.os.storage.StorageManager::class.java)
+        return manager.storageVolumes.mapNotNull { volume ->
+            if (volume.state != android.os.Environment.MEDIA_MOUNTED && volume.state != android.os.Environment.MEDIA_MOUNTED_READ_ONLY) return@mapNotNull null
+            val root = volume.directory ?: return@mapNotNull null
+            if (!root.canRead()) return@mapNotNull null
+            StorageSource.DeviceVolume(root, if (volume.isPrimary) "INTERNAL STORAGE" else volume.getDescription(context))
+        }.distinctBy { it.id }
     }
 
     fun loadMountedSafSources(): List<StorageSource.SafTree> {
@@ -191,7 +203,7 @@ class FileRepository(private val context: Context) {
             }
     }
 
-    private fun listSafDirectory(treeUri: Uri, parentDocId: String): List<DataFileItem> {
+    private fun listSafDirectory(treeUri: Uri, parentDocId: String, strict: Boolean = false): List<DataFileItem> {
         val results = mutableListOf<DataFileItem>()
         val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
         val projection = arrayOf(
@@ -212,7 +224,7 @@ class FileRepository(private val context: Context) {
                 while (cursor.moveToNext()) {
                     val docId = if (idIdx >= 0) cursor.getString(idIdx) else continue
                     val name = if (nameIdx >= 0) cursor.getString(nameIdx) ?: "Unnamed" else "Unnamed"
-                    if (name.startsWith(".")) continue
+                    if (!strict && name.startsWith(".")) continue
                     val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "application/octet-stream" else "application/octet-stream"
                     val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
                     val modified = if (modIdx >= 0 && !cursor.isNull(modIdx)) cursor.getLong(modIdx) else 0L
@@ -236,8 +248,8 @@ class FileRepository(private val context: Context) {
                         )
                     )
                 }
-            }
-        }
+            } ?: throw java.io.IOException("Missing directory cursor")
+        }.onFailure { if (strict) throw it }
         return results
     }
 
@@ -248,6 +260,7 @@ class FileRepository(private val context: Context) {
         }
         runCatching {
             if (parent.localDir != null) {
+                requireSafePath(parent.localDir)
                 val target = File(parent.localDir, cleanName)
                 if (target.exists()) throw IllegalStateException("Directory already exists")
                 if (!target.mkdir()) throw IllegalStateException("Could not create directory")
@@ -272,6 +285,7 @@ class FileRepository(private val context: Context) {
             var deletedCount = 0
             for (item in items) {
                 val success = if (item.localFile != null) {
+                    requireSafePath(item.localFile)
                     item.localFile.deleteRecursively()
                 } else if (item.contentUri != null) {
                     DocumentsContract.deleteDocument(context.contentResolver, item.contentUri)
@@ -294,6 +308,7 @@ class FileRepository(private val context: Context) {
         }
         runCatching {
             if (item.localFile != null) {
+                requireSafePath(item.localFile)
                 val parent = item.localFile.parentFile ?: throw IllegalStateException("Missing parent")
                 val target = File(parent, newName)
                 if (target.exists()) throw IllegalStateException("Name already in use")
@@ -316,6 +331,8 @@ class FileRepository(private val context: Context) {
         runCatching {
             var processed = 0
             for (item in clipboard.items) {
+                item.localFile?.let(::requireSafePath)
+                destination.localDir?.let(::requireSafePath)
                 if (isMovingIntoSelfOrDescendant(item, destination)) {
                     throw IllegalStateException("Cannot place folder '${item.name}' inside itself")
                 }
@@ -333,12 +350,12 @@ class FileRepository(private val context: Context) {
                             val target = uniqueLocalTarget(destination.localDir, item.name)
                             if (!item.localFile.renameTo(target)) {
                                 copyLocalRecursive(item.localFile, target)
-                                item.localFile.deleteRecursively()
+                                if (!item.localFile.deleteRecursively()) throw java.io.IOException("Source deletion incomplete")
                             }
                             processed++
                         } else {
                             copyItemToDestination(item, destination)
-                            deleteItems(listOf(item))
+                            deleteItems(listOf(item)).getOrThrow()
                             processed++
                         }
                     }
@@ -356,6 +373,8 @@ class FileRepository(private val context: Context) {
             var movedCount = 0
             val undoRecords = mutableListOf<LocalMoveUndo>()
             for (item in items) {
+                item.localFile?.let(::requireSafePath)
+                destination.localDir?.let(::requireSafePath)
                 if (isMovingIntoSelfOrDescendant(item, destination)) {
                     continue
                 }
@@ -368,7 +387,7 @@ class FileRepository(private val context: Context) {
                     val renamed = item.localFile.renameTo(target)
                     if (!renamed) {
                         copyLocalRecursive(item.localFile, target)
-                        item.localFile.deleteRecursively()
+                        if (!item.localFile.deleteRecursively()) throw java.io.IOException("Source deletion incomplete")
                     }
                     undoRecords.add(
                         LocalMoveUndo(
@@ -385,7 +404,7 @@ class FileRepository(private val context: Context) {
                         continue
                     }
                     copyItemToDestination(item, destination)
-                    deleteItems(listOf(item))
+                    deleteItems(listOf(item)).getOrThrow()
                     movedCount++
                 }
             }
@@ -403,7 +422,7 @@ class FileRepository(private val context: Context) {
                     restored++
                 } else {
                     copyLocalRecursive(rec.movedFile, restoreTarget)
-                    rec.movedFile.deleteRecursively()
+                    if (!rec.movedFile.deleteRecursively()) throw java.io.IOException("Source deletion incomplete")
                     restored++
                 }
             }
@@ -428,6 +447,7 @@ class FileRepository(private val context: Context) {
                 }
 
                 if (destination.localDir != null) {
+                    requireSafePath(destination.localDir)
                     val target = uniqueLocalTarget(destination.localDir, finalName)
                     context.contentResolver.openInputStream(uri)?.use { input ->
                         FileOutputStream(target).use { output ->
@@ -470,9 +490,9 @@ class FileRepository(private val context: Context) {
         }
     }
 
-    suspend fun getStorageTelemetry(currentItemCount: Int): StorageTelemetry = withContext(Dispatchers.IO) {
+    suspend fun getStorageTelemetry(currentItemCount: Int, location: DirectoryLocation): StorageTelemetry = withContext(Dispatchers.IO) {
         runCatching {
-            val stat = StatFs(getLocalVaultRoot().path)
+            val stat = StatFs(location.localDir?.path ?: throw java.io.IOException("Provider capacity unavailable"))
             val total = stat.totalBytes
             val free = stat.availableBytes
             val used = (total - free).coerceAtLeast(0L)
@@ -483,8 +503,13 @@ class FileRepository(private val context: Context) {
                 currentFolderItemCount = currentItemCount
             )
         }.getOrElse {
-            StorageTelemetry(currentFolderItemCount = currentItemCount)
+            StorageTelemetry(totalBytes = 0L, currentFolderItemCount = currentItemCount)
         }
+    }
+
+    private fun requireSafePath(file: File) {
+        if (Regex("(?i)(^|/)Android/(data|obb)(/|$)").containsMatchIn(file.canonicalPath))
+            throw java.io.IOException("Protected Android directory")
     }
 
     private fun isMovingIntoSelfOrDescendant(item: DataFileItem, destination: DirectoryLocation): Boolean {
@@ -494,11 +519,11 @@ class FileRepository(private val context: Context) {
             val dstPath = destination.localDir.canonicalPath
             return dstPath == srcPath || dstPath.startsWith("$srcPath${File.separator}")
         }
-        if (item.documentId != null && destination.documentId != null && item.treeUri == destination.treeUri) {
+        if (item.documentId != null && destination.documentId != null && item.treeUri?.authority == destination.treeUri?.authority) {
             return destination.documentId == item.documentId ||
                 destination.documentId.startsWith("${item.documentId}/")
         }
-        return false
+        return (item.localFile != null) != (destination.localDir != null)
     }
 
     private fun copyItemToDestination(item: DataFileItem, destination: DirectoryLocation) {
@@ -527,9 +552,11 @@ class FileRepository(private val context: Context) {
     }
 
     private fun copyLocalRecursive(src: File, dst: File) {
+        requireSafePath(src)
+        requireSafePath(dst)
         if (src.isDirectory) {
-            dst.mkdirs()
-            src.listFiles()?.forEach { child ->
+            if (!dst.mkdirs() && !dst.isDirectory) throw java.io.IOException("Cannot create destination")
+            (src.listFiles() ?: throw java.io.IOException("Cannot enumerate source directory")).forEach { child ->
                 copyLocalRecursive(child, File(dst, child.name))
             }
         } else {
@@ -542,16 +569,17 @@ class FileRepository(private val context: Context) {
     }
 
     private fun copySafToLocalRecursive(treeUri: Uri, docId: String, isDir: Boolean, dst: File) {
+        requireSafePath(dst)
         if (isDir) {
-            dst.mkdirs()
-            val children = listSafDirectory(treeUri, docId)
+            if (!dst.mkdirs()) throw java.io.IOException("Cannot create destination")
+            val children = listSafDirectory(treeUri, docId, strict = true)
             for (child in children) {
-                val childDocId = child.documentId ?: continue
+                val childDocId = child.documentId ?: throw java.io.IOException("Missing document ID")
                 copySafToLocalRecursive(treeUri, childDocId, child.isDirectory, File(dst, child.name))
             }
         } else {
             val srcUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
-            context.contentResolver.openInputStream(srcUri)?.use { input ->
+            (context.contentResolver.openInputStream(srcUri) ?: throw java.io.IOException("Cannot open source")).use { input ->
                 FileOutputStream(dst).use { output ->
                     input.copyTo(output)
                 }
@@ -560,6 +588,7 @@ class FileRepository(private val context: Context) {
     }
 
     private fun copyLocalToSafRecursive(src: File, dstTreeUri: Uri, dstParentDocId: String) {
+        requireSafePath(src)
         val parentUri = DocumentsContract.buildDocumentUriUsingTree(dstTreeUri, dstParentDocId)
         if (src.isDirectory) {
             val createdDirUri = DocumentsContract.createDocument(
@@ -567,9 +596,9 @@ class FileRepository(private val context: Context) {
                 parentUri,
                 DocumentsContract.Document.MIME_TYPE_DIR,
                 src.name
-            ) ?: return
+            ) ?: throw java.io.IOException("Provider rejected destination")
             val newParentDocId = DocumentsContract.getDocumentId(createdDirUri)
-            src.listFiles()?.forEach { child ->
+            (src.listFiles() ?: throw java.io.IOException("Cannot enumerate source")).forEach { child ->
                 copyLocalToSafRecursive(child, dstTreeUri, newParentDocId)
             }
         } else {
@@ -579,9 +608,9 @@ class FileRepository(private val context: Context) {
                 parentUri,
                 mime,
                 src.name
-            ) ?: return
+            ) ?: throw java.io.IOException("Provider rejected destination")
             src.inputStream().use { input ->
-                context.contentResolver.openOutputStream(createdFileUri)?.use { output ->
+                (context.contentResolver.openOutputStream(createdFileUri) ?: throw java.io.IOException("Cannot open destination")).use { output ->
                     input.copyTo(output)
                 }
             }
@@ -604,11 +633,11 @@ class FileRepository(private val context: Context) {
                 parentUri,
                 DocumentsContract.Document.MIME_TYPE_DIR,
                 name
-            ) ?: return
+            ) ?: throw java.io.IOException("Provider rejected destination")
             val newDirDocId = DocumentsContract.getDocumentId(createdDirUri)
-            val children = listSafDirectory(srcTreeUri, srcDocId)
+            val children = listSafDirectory(srcTreeUri, srcDocId, strict = true)
             for (child in children) {
-                val childDocId = child.documentId ?: continue
+                val childDocId = child.documentId ?: throw java.io.IOException("Missing document ID")
                 copySafToSafRecursive(
                     srcTreeUri,
                     childDocId,
@@ -626,9 +655,9 @@ class FileRepository(private val context: Context) {
                 parentUri,
                 mimeType,
                 name
-            ) ?: return
-            context.contentResolver.openInputStream(srcUri)?.use { input ->
-                context.contentResolver.openOutputStream(createdFileUri)?.use { output ->
+            ) ?: throw java.io.IOException("Provider rejected destination")
+            (context.contentResolver.openInputStream(srcUri) ?: throw java.io.IOException("Cannot open source")).use { input ->
+                (context.contentResolver.openOutputStream(createdFileUri) ?: throw java.io.IOException("Cannot open destination")).use { output ->
                     input.copyTo(output)
                 }
             }

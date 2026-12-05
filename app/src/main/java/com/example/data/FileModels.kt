@@ -14,6 +14,10 @@ sealed class StorageSource {
         override val id: String = "local_vault"
     }
 
+    data class DeviceVolume(val rootDir: File, override val label: String) : StorageSource() {
+        override val id: String = "volume_${rootDir.absolutePath}"
+    }
+
     data class SafTree(
         val treeUri: Uri,
         override val label: String
