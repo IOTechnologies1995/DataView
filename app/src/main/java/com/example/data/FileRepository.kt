@@ -103,6 +103,7 @@ class FileRepository(private val context: Context) {
                 name = "ROOT",
                 localDir = source.rootDir
             )
+            is StorageSource.DeviceVolume -> DirectoryLocation(source.rootDir.absolutePath, source.label, localDir = source.rootDir)
             is StorageSource.SafTree -> {
                 val docId = DocumentsContract.getTreeDocumentId(source.treeUri)
                 DirectoryLocation(
@@ -113,6 +114,17 @@ class FileRepository(private val context: Context) {
                 )
             }
         }
+    }
+
+    fun discoverDeviceSources(): List<StorageSource.DeviceVolume> {
+        if (android.os.Build.VERSION.SDK_INT < 30 || !android.os.Environment.isExternalStorageManager()) return emptyList()
+        val manager = context.getSystemService(android.os.storage.StorageManager::class.java)
+        return manager.storageVolumes.mapNotNull { volume ->
+            if (volume.state != android.os.Environment.MEDIA_MOUNTED && volume.state != android.os.Environment.MEDIA_MOUNTED_READ_ONLY) return@mapNotNull null
+            val root = volume.directory ?: return@mapNotNull null
+            if (!root.canRead()) return@mapNotNull null
+            StorageSource.DeviceVolume(root, if (volume.isPrimary) "INTERNAL STORAGE" else volume.getDescription(context))
+        }.distinctBy { it.id }
     }
 
     fun loadMountedSafSources(): List<StorageSource.SafTree> {
@@ -333,12 +345,12 @@ class FileRepository(private val context: Context) {
                             val target = uniqueLocalTarget(destination.localDir, item.name)
                             if (!item.localFile.renameTo(target)) {
                                 copyLocalRecursive(item.localFile, target)
-                                item.localFile.deleteRecursively()
+                                if (!item.localFile.deleteRecursively()) throw java.io.IOException("Source deletion incomplete")
                             }
                             processed++
                         } else {
                             copyItemToDestination(item, destination)
-                            deleteItems(listOf(item))
+                            deleteItems(listOf(item)).getOrThrow()
                             processed++
                         }
                     }
@@ -368,7 +380,7 @@ class FileRepository(private val context: Context) {
                     val renamed = item.localFile.renameTo(target)
                     if (!renamed) {
                         copyLocalRecursive(item.localFile, target)
-                        item.localFile.deleteRecursively()
+                        if (!item.localFile.deleteRecursively()) throw java.io.IOException("Source deletion incomplete")
                     }
                     undoRecords.add(
                         LocalMoveUndo(
@@ -385,7 +397,7 @@ class FileRepository(private val context: Context) {
                         continue
                     }
                     copyItemToDestination(item, destination)
-                    deleteItems(listOf(item))
+                    deleteItems(listOf(item)).getOrThrow()
                     movedCount++
                 }
             }
@@ -528,8 +540,8 @@ class FileRepository(private val context: Context) {
 
     private fun copyLocalRecursive(src: File, dst: File) {
         if (src.isDirectory) {
-            dst.mkdirs()
-            src.listFiles()?.forEach { child ->
+            if (!dst.mkdirs() && !dst.isDirectory) throw java.io.IOException("Cannot create destination")
+            (src.listFiles() ?: throw java.io.IOException("Cannot enumerate source directory")).forEach { child ->
                 copyLocalRecursive(child, File(dst, child.name))
             }
         } else {
