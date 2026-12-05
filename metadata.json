@@ -1,0 +1,6 @@
+{
+  "name": "DATA",
+  "description": "Futuristic cyberpunk Android file explorer and manager with drag-and-drop, built-in image and PDF previews, folder creation, and clipboard operations.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
